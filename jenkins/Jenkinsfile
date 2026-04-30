@@ -1,0 +1,196 @@
+// ─────────────────────────────────────────────────────────────
+//  CI/CD Pipeline — GCP Edition
+//  Vaibhav Singh Soun | DevOps Engineer
+//
+//  Flow: GitHub → Test → SonarQube → Docker → Artifact Registry → GKE
+// ─────────────────────────────────────────────────────────────
+
+pipeline {
+    agent any
+
+    environment {
+        // ── UPDATE THESE 2 LINES ONLY ──────────────────────────
+        PROJECT_ID      = ''          // e.g. cicd-demo-vaibhav
+        REGION          = 'asia-south1'               // Mumbai
+        // ───────────────────────────────────────────────────────
+
+        IMAGE_NAME      = 'cicd-demo-app'
+        IMAGE_TAG       = "${env.GIT_COMMIT[0..6]}"
+        REGISTRY        = "${REGION}-docker.pkg.dev/${PROJECT_ID}/cicd-repo"
+        FULL_IMAGE      = "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+        LATEST_IMAGE    = "${REGISTRY}/${IMAGE_NAME}:latest"
+
+        // Jenkins credential IDs
+        GCP_SA_KEY      = 'gcp-service-account-key'  // JSON key file credential
+        SONAR_TOKEN     = 'sonarqube-token'
+
+        // K8s
+        K8S_DEPLOYMENT  = 'cicd-demo-app'
+        K8S_NAMESPACE   = 'default'
+        K8S_CONTAINER   = 'app'
+        CLUSTER_NAME    = 'cicd-cluster'
+    }
+
+    options {
+        timestamps()
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        disableConcurrentBuilds()
+    }
+
+    stages {
+
+        // ── Stage 1: Checkout ──────────────────────────────────
+        stage('Checkout') {
+            steps {
+                echo '📥 Checking out source code...'
+                checkout scm
+                sh 'git log --oneline -3'
+            }
+        }
+
+        // ── Stage 2: Unit Tests ────────────────────────────────
+        stage('Test') {
+            steps {
+                echo '🧪 Running unit tests...'
+                sh '''
+                    pip install -r app/requirements.txt --quiet
+                    pytest app/test_app.py \
+                        --cov=app \
+                        --cov-report=xml:coverage.xml \
+                        --cov-report=term-missing \
+                        -v
+                '''
+            }
+            post {
+                failure { echo '❌ Tests failed — pipeline halted' }
+            }
+        }
+
+        // ── Stage 3: SonarQube ─────────────────────────────────
+        stage('SonarQube Analysis') {
+            steps {
+                echo '🔍 Running SonarQube scan...'
+                withSonarQubeEnv('SonarQube') {
+                    sh '''
+                        sonar-scanner \
+                          -Dsonar.projectKey=cicd-demo-app \
+                          -Dsonar.sources=app \
+                          -Dsonar.python.coverage.reportPaths=coverage.xml \
+                          -Dsonar.language=py
+                    '''
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            steps {
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        // ── Stage 4: Authenticate to GCP ──────────────────────
+        stage('GCP Auth') {
+            steps {
+                echo '🔐 Authenticating to GCP...'
+                withCredentials([file(credentialsId: "${GCP_SA_KEY}", variable: 'GCP_KEY_FILE')]) {
+                    sh '''
+                        gcloud auth activate-service-account --key-file=$GCP_KEY_FILE
+                        gcloud config set project ''' + PROJECT_ID + '''
+                        gcloud auth configure-docker ''' + REGION + '''-docker.pkg.dev --quiet
+                    '''
+                }
+            }
+        }
+
+        // ── Stage 5: Docker Build ──────────────────────────────
+        stage('Docker Build') {
+            steps {
+                echo "🐳 Building: ${FULL_IMAGE}"
+                sh """
+                    docker build \
+                        --build-arg APP_VERSION=${IMAGE_TAG} \
+                        --tag ${FULL_IMAGE} \
+                        --tag ${LATEST_IMAGE} \
+                        --file Dockerfile \
+                        .
+                """
+            }
+        }
+
+        // ── Stage 6: Push to Artifact Registry ────────────────
+        stage('Push to Artifact Registry') {
+            steps {
+                echo '📦 Pushing to GCP Artifact Registry...'
+                sh """
+                    docker push ${FULL_IMAGE}
+                    docker push ${LATEST_IMAGE}
+                """
+            }
+        }
+
+        // ── Stage 7: Connect to GKE ────────────────────────────
+        stage('Connect to GKE') {
+            steps {
+                echo '☸️  Connecting kubectl to GKE cluster...'
+                sh """
+                    gcloud container clusters get-credentials ${CLUSTER_NAME} \
+                        --region=${REGION} \
+                        --project=${PROJECT_ID}
+                    kubectl cluster-info
+                """
+            }
+        }
+
+        // ── Stage 8: Deploy to GKE ─────────────────────────────
+        stage('Deploy to GKE') {
+            steps {
+                echo "🚀 Deploying ${IMAGE_TAG} to GKE..."
+                sh """
+                    kubectl set image deployment/${K8S_DEPLOYMENT} \
+                        ${K8S_CONTAINER}=${FULL_IMAGE} \
+                        --namespace=${K8S_NAMESPACE}
+
+                    kubectl rollout status deployment/${K8S_DEPLOYMENT} \
+                        --namespace=${K8S_NAMESPACE} \
+                        --timeout=180s
+                """
+            }
+            post {
+                failure {
+                    echo '⚠️ Deploy failed — rolling back...'
+                    sh "kubectl rollout undo deployment/${K8S_DEPLOYMENT} --namespace=${K8S_NAMESPACE}"
+                }
+            }
+        }
+
+        // ── Stage 9: Smoke Test ────────────────────────────────
+        stage('Smoke Test') {
+            steps {
+                echo '💨 Running smoke test...'
+                sh '''
+                    sleep 15
+                    EXTERNAL_IP=$(kubectl get svc cicd-demo-app-svc \
+                        -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+                    echo "App URL: http://${EXTERNAL_IP}"
+                    curl -sf http://${EXTERNAL_IP}/health && echo "✅ Health check passed"
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "✅ Deployed ${IMAGE_TAG} to GKE successfully!"
+        }
+        failure {
+            echo "❌ Pipeline failed — check logs above"
+        }
+        always {
+            sh "docker rmi ${FULL_IMAGE} ${LATEST_IMAGE} || true"
+            cleanWs()
+        }
+    }
+}
